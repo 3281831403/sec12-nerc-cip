@@ -81,10 +81,10 @@ def normalize_requirement(value):
     text = value.strip()
     out = []
     for char in text:
-        if char.isalnum():
-            out.append(char)
+        if char.isascii() and char.isalnum():
+            out.append(char.lower())
         elif char in SEPARATORS:
-            if out:
+            if out and out[-1] != ".":
                 out.append(".")
         else:
             raise ValueError(ERROR)
@@ -122,6 +122,9 @@ def load_register(document):
         vid = _text(item["id"], MAX_LABEL)
         if not vid.startswith("vio-") or not vid[4:].isdigit():
             raise ValueError(ERROR)
+        if vid in seen_ids:
+            raise ValueError(ERROR)
+        seen_ids.add(vid)
         asset = _text(item["asset"], MAX_LABEL)
         if not asset.startswith("bes-") or not asset[4:].isdigit():
             raise ValueError(ERROR)
@@ -131,6 +134,8 @@ def load_register(document):
         requirement = normalize_requirement(item["requirement"])
         discovered = _stamp(item["discovered"])
         signature = (asset, requirement, discovered)
+        if signature in signatures:
+            raise ValueError(ERROR)
         signatures.add(signature)
         violations.append(
             {
@@ -152,6 +157,8 @@ def load_register(document):
         if not vid.startswith("vio-") or not vid[4:].isdigit():
             raise ValueError(ERROR)
         if mid in {record["id"] for record in mitigations.values()}:
+            raise ValueError(ERROR)
+        if vid in mitigations:
             raise ValueError(ERROR)
         mitigations[vid] = {"id": mid, "submitted": _stamp(item["submitted"])}
     state = {
@@ -198,7 +205,9 @@ def classify_violations(parsed, inventory):
         asset = assets.get(item["asset"])
         if asset is None:
             raise ValueError(ERROR)
-        if SEVERITY_RANK[item["severity"]] < SEVERITY_RANK[FLOOR[asset["impact"]]] - 1:
+        if item["requirement"] not in asset["requirements"]:
+            raise ValueError(ERROR)
+        if SEVERITY_RANK[item["severity"]] < SEVERITY_RANK[FLOOR[asset["impact"]]]:
             raise ValueError(ERROR)
         record = dict(item)
         record["impact"] = asset["impact"]
@@ -213,6 +222,7 @@ def classify_violations(parsed, inventory):
             record["submitted"] = None
             record["mitigation"] = ""
         records[item["id"]] = record
+    records = dict(sorted(records.items()))
     state = {"state": "classified", "id": parsed["id"], "violations": records}
     return _base(state, "classify")
 
@@ -226,7 +236,7 @@ def evaluate_violations(classified, now):
     for vid, item in classified["violations"].items():
         if item["submitted"] is None:
             status = "unmitigated"
-        elif item["submitted"] >= item["due"]:
+        elif item["submitted"] > item["due"]:
             status = "overdue"
         else:
             status = "mitigated"
@@ -253,10 +263,10 @@ def judge(state, policy=DEFAULT_POLICY):
     blocking = []
     for vid in sorted(state["violations"]):
         item = state["violations"][vid]
-        if item["status"] == "overdue" and policy == "mitigated":
+        if item["status"] == "overdue":
             blocking.append(vid)
         elif item["status"] == "unmitigated":
-            if item["impact"] == "high" or policy == "strict":
+            if item["impact"] in ("high", "medium") or policy == "strict":
                 blocking.append(vid)
     verdict = "fail" if blocking else "pass"
     state = dict(state)
@@ -278,7 +288,10 @@ def run_cip_review(inventory, document, now, policy=DEFAULT_POLICY):
         classified = classify_violations(parsed, inventory)
     except ValueError:
         return _reject("classify", "inapplicable_violation")
-    evaluated = evaluate_violations(classified, now)
+    try:
+        evaluated = evaluate_violations(classified, now)
+    except ValueError:
+        return _reject("evaluate", "misdated_mitigation")
     if evaluated.get("state") != "evaluated":
         return _reject("evaluate", "misdated_mitigation")
     judged = judge(evaluated, policy)
